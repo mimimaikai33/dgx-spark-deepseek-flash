@@ -1,0 +1,18 @@
+# Continue (Qoder) — chat + autocomplete against the local server.
+# Replace SPARK_HOST with your DGX Spark's hostname or IP.
+# ~/.continue/config.yaml
+name: local-models
+version: 0.0.1
+models:
+  - provider: openai
+    name: deepseek-v4.1-flash
+    model: deepseek-v4.1-flash
+    apiBase: http://SPARK_HOST:8080/v1
+    roles:
+      - chat
+  - provider: openai
+    name: deepseek-v4.1-flash-autocomplete
+    model: deepseek-v4.1-flash
+    apiBase: http://SPARK_HOST:8080/v1
+    roles:
+      - autocomplete

@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Measurement artifacts (regenerate with the probes)
+*.log
+probe*.json
+ab_*.json
+night_report.json
+golden_score_result.json
+memtest*.json
+
+# Runtime state
+ds41f-kv/
+*.pid
+
+# OS
+.DS_Store
