@@ -4,22 +4,44 @@ The DGX Spark's GB10 is a unified-memory SoC: one 121 GiB LPDDR5X pool serves th
 the GPU, and all CUDA allocations. There is no PCIe boundary and no reclaim path for
 pinned pages. This document is the ledger behind every protection in this repo.
 
-## Where 121 GiB goes while serving
+## Where 121 GiB goes while serving (256K default recipe)
 
-Measured with the 110.2 GiB model loaded, vision tower included, FastAPI serving:
+`free -m` right after load (256K window, `-cq 8,8`, vision lazy, 0 requests):
+**MemFree 2.17 GiB, MemAvailable 1.06 GiB, swap used 33 MiB.**
+After heavy traffic — including four concurrent 37.6k-token prefills — the host-side
+ledger settles at:
 
 | Consumer | Size |
 |---|---|
-| CUDA-reserved (weights, workspace, DSA pools at 200k, draft, vision) | ~112.2 GiB |
-| Server host RSS (Python, FastAPI, host buffers) | ~2.3–2.8 GiB |
-| NVIDIA UVM/kernel metadata (Slab, unreclaimable) | ~2.25 GiB |
-| Page tables for the 111-GiB mapping (PageTables + SecPageTables) | ~0.64 GiB |
-| Kernel reserve (`vm.min_free_kbytes`, deliberately set to 1 GiB) | 1.0 GiB |
-| Free after all of the above | ~2 GiB MemFree |
+| Server host RSS (Python/FastAPI, recurrent checkpoints, host buffers) | 3.37 GiB (2.0 GiB right after load) |
+| NVIDIA UVM/kernel metadata (Slab, unreclaimable) | 2.28 GiB |
+| Page tables for the 110-GiB mapping | 0.41 GiB |
+| Shmem (`/dev/zero` mapping 226 MiB) | 0.23 GiB |
+| Free | ~1.9 GiB MemFree / ~0.26 GiB MemAvailable |
+| Swap used | ~0.1 GiB of a 100 GiB NVMe swapfile |
+
+The rest (~119 GiB) is CUDA-reserved: weights, workspace, the FP8 KV cache, DSA pools
+and the draft model. The server RSS growth from ~2.0 to ~3.3 GiB happens on the first
+large prefills (checkpoints fill their 0.5 GiB budget, host buffers grow) and then stays
+stable across further traffic.
+
+### What the context window costs
+
+Measured on the same box, same flags otherwise:
+
+| Window | `-cs` | MemFree after load | MemAvailable after load |
+|---|---|---|---|
+| 512K | 524288 | 1.83 GiB | 0.51 GiB (swap 761 MiB) |
+| 256K (default) | 262144 | 2.17 GiB | 1.06 GiB (swap 33 MiB) |
+
+The FP8 KV cache (`-cq 8,8`) is ~1.79 KiB/token: ~0.48 GiB at 256K, ~0.94 GiB at 512K,
+plus the DSA pools. The 512K window works (verified with a 355k-token prefill) but the
+256K default returns ~0.34 GiB MemFree and ~0.58 GiB MemAvailable — real headroom for
+the checkpoint budget and transient prefill buffers.
 
 Two accounting facts that shape every gate in this repo:
 
-1. **`MemAvailable` runs 1.2–1.5 GiB below `MemFree` on this kernel.** The estimate
+1. **`MemAvailable` runs 1.2–1.6 GiB below `MemFree` on this kernel.** The estimate
    subtracts the unreclaimable UVM slab and the min-free reserve. A gate or watchdog
    that keys on `MemAvailable` will refuse work that the box can actually do —
    gate on `MemFree`.
@@ -39,8 +61,8 @@ exists to keep the box out of that regime.
 
 1. **Admission gate (server).** Every request passes a `MemFree` check before prefill.
    Below 0.9 GiB the server answers `503 {"type": "memory_pressure"}` instead of
-   starting a prefill that could lock the machine. One-request-at-a-time already
-   serializes demand; the gate catches cumulative pressure (a huge previous request,
+   starting a prefill that could lock the machine. The slot semaphore serializes beyond
+   4 concurrent requests; the gate catches cumulative pressure (a huge previous request,
    an apt spike, a burst).
 2. **Kill-guard (maintenance jobs).** `bin/night-window.sh` runs every measurement under
    a guard that samples `MemAvailable` every 2 s and SIGKILLs the job below 0.4 GiB,

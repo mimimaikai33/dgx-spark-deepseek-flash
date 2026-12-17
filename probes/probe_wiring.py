@@ -1,10 +1,9 @@
-#!/usr/bin/env python3
-"""probe_wiring v4: A/B-faehig - Draft-/Chunk-/NGRAM-Knobs korrekt an den Generator verdrahtet.
-- job1 24k: Decode-Baseline (A/B-Masszahl)
-- job2 adopt: Resume-Geschwindigkeit
-- job3 fill (via --fill-tokens, default klein): optionale Langkontext-Messung
-Neu in v4: -ndt/-dds/-dc/-hdt aus model_init + --chunk (Generator max_chunk_size) werden
-wirklich an den Generator gereicht (model_init parst sie nur!).
+"""probe_wiring: A/B wiring probe — draft/chunk/ngram knobs wired through to the Generator.
+- job1_24k: decode baseline (the A/B metric)
+- job2_adopt: resume latency (same prompt + suffix)
+- job3_fill (via --fill-tokens, small by default): optional long-context probe
+The model_init flags -ndt/-dds/-dc/-hdt and --chunk (Generator max_chunk_size) are passed
+to the Generator explicitly (model_init only parses them).
 """
 import argparse
 import json

@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""verify_server: Vollverifikation des ds41f-Servers (localhost:8080).
-Testet: health, models, Chat DE/EN, Tool-Roundtrip, Vision (Base64-Bild),
-Adopt-Latenz (gleiche Konversation zweimal), RAM-Ledger. Nutzt das exl3-venv
-(PIL vorhanden). Läuft AUF der Spark.
+"""verify_server: end-to-end acceptance check for the ds41f server (localhost:8080).
+
+Checks: health, models, chat DE/EN, tool round trip, thinking mode (reasoning_content),
+vision (base64 image), 4 concurrent slots, adopt latency (same conversation twice),
+RAM ledger. Runs ON the Spark with the exl3 venv (PIL available).
 """
 import base64
 import io
 import json
+import threading
 import time
 import urllib.request
 
@@ -37,10 +39,10 @@ def get(path):
         return json.loads(r.read())
 
 
-def memavail():
+def meminfo(gib_key):
     with open("/proc/meminfo") as f:
         for l in f:
-            if l.startswith("MemAvailable:"):
+            if l.startswith(gib_key + ":"):
                 return round(int(l.split()[1]) / 1048576, 2)
     return -1
 
@@ -48,15 +50,16 @@ def memavail():
 def main():
     # 1. Health
     h = get("/health")
-    check("health", h.get("status") == "ok", f"uptime={h.get('uptime_s')}s busy={h.get('busy')}")
+    check("health", h.get("status") == "ok",
+          f"uptime={h.get('uptime_s')}s busy={h.get('busy')} slots={h.get('max_slots')}")
 
     # 2. Models
     m = get("/v1/models")
     d = m["data"][0]
-    check("models", d["id"] == "deepseek-v4.1-flash", f"ctx={d.get('context_length')} vision={d.get('supports_vision')}")
+    check("models", d["id"] == "deepseek-v4.1-flash",
+          f"ctx={d.get('context_length')} vision={d.get('supports_vision')}")
 
     # 3. Chat DE
-    t0 = time.time()
     r = post("/v1/chat/completions", {"messages": [
         {"role": "system", "content": "Du bist ein praeziser Assistent."},
         {"role": "user", "content": "Nenne die drei additiven Primfarben. Ein Satz reicht."}],
@@ -66,7 +69,7 @@ def main():
     ok = any(c in txt.lower() for c in ("rot", "grün", "gruen", "blau"))
     check("chat_de", ok, f"tok_s={tok_s} text={txt[:80]!r}")
 
-    # 4. Chat EN (Coding)
+    # 4. Chat EN (coding)
     r = post("/v1/chat/completions", {"messages": [
         {"role": "user", "content": "Write a Python one-liner to reverse a string s."}],
         "max_tokens": 120})
@@ -74,7 +77,7 @@ def main():
     tok_s = r.get("extra", {}).get("tok_s")
     check("chat_en_code", "s[::-1]" in txt or "[::-1]" in txt, f"tok_s={tok_s}")
 
-    # 5. Tool-Roundtrip
+    # 5. Tool round trip
     tools = [{"type": "function", "function": {
         "name": "get_weather",
         "description": "Get current weather for a city",
@@ -99,10 +102,38 @@ def main():
         ok = ("18" in txt2 or "sonnig" in txt2.lower())
         check("tool_result_answer", ok, f"text={txt2[:100]!r}")
 
-    # 6. Vision (rotes Quadrat mit weissem Kreis)
+    # 6. Thinking mode (non-stream: reasoning_content; stream: reasoning_content deltas)
+    r = post("/v1/chat/completions", {"messages": [
+        {"role": "user", "content": "What is 17 * 23? Think it through."}],
+        "reasoning_effort": "high", "max_tokens": 400})
+    m0 = r["choices"][0]["message"]
+    rc = m0.get("reasoning_content") or ""
+    check("thinking_nonstream", len(rc) > 0 and "391" in (m0.get("content") or ""),
+          f"reasoning_chars={len(rc)} answer={str(m0.get('content'))[:40]!r}")
+
+    req = urllib.request.Request(BASE + "/v1/chat/completions", data=json.dumps({
+        "messages": [{"role": "user", "content": "Say pong."}],
+        "reasoning_effort": "low", "max_tokens": 150, "stream": True}).encode(),
+        headers={"Content-Type": "application/json"})
+    rc_chars, content, fin = 0, "", None
+    with urllib.request.urlopen(req, timeout=300) as resp:
+        for line in resp:
+            s = line.decode("utf-8", "ignore").strip()
+            if not s.startswith("data:") or s == "data: [DONE]":
+                continue
+            j = json.loads(s[5:])
+            ch = (j.get("choices") or [{}])[0]
+            dl = ch.get("delta") or {}
+            rc_chars += len(dl.get("reasoning_content") or "")
+            content += dl.get("content") or ""
+            fin = ch.get("finish_reason") or fin
+    check("thinking_stream", rc_chars > 0 and fin == "stop" and len(content.strip()) > 0,
+          f"reasoning_chars={rc_chars} content={content.strip()[:40]!r} finish={fin}")
+
+    # 7. Vision (red square with a white circle)
     img = Image.new("RGB", (256, 256), (180, 20, 20))
-    d = ImageDraw.Draw(img)
-    d.ellipse([96, 96, 160, 160], fill=(255, 255, 255))
+    dr = ImageDraw.Draw(img)
+    dr.ellipse([96, 96, 160, 160], fill=(255, 255, 255))
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     b64 = base64.b64encode(buf.getvalue()).decode()
@@ -115,7 +146,28 @@ def main():
     ok = ("rot" in tl or "red" in tl) and ("kreis" in tl or "circle" in tl or "weiß" in tl or "white" in tl)
     check("vision_image", ok, f"tok_s={r.get('extra', {}).get('tok_s')} text={txt[:120]!r}")
 
-    # 7. Adopt-Latenz: ~8k-Token-Konversation zweimal (zweiter Turn = adoptiert)
+    # 8. Concurrent slots (4 requests at once, all must succeed)
+    res = {}
+
+    def worker(i):
+        try:
+            rr = post("/v1/chat/completions", {"messages": [
+                {"role": "user", "content": f"Count to {5 + i}."}], "max_tokens": 24})
+            res[i] = bool(rr["choices"][0]["message"].get("content"))
+        except Exception as e:
+            res[i] = f"ERR {e}"
+
+    ts = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+    t0 = time.time()
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    wall = time.time() - t0
+    check("slots_4_concurrent", all(v is True for v in res.values()),
+          f"wall={wall:.1f}s results={res}")
+
+    # 9. Adopt latency: ~24k-token conversation twice (second turn adopts the prefix)
     long_text = ("Die verteilte Inferenzschicht plant Experten-Kernel ueber das unified "
                  "memory fabric, laedt quantisierte Gewichtsseiten asynchron und misst "
                  "Routing-Entscheidungen anhand der Tokenverteilung aus dem Prefill. ") * 320
@@ -130,10 +182,11 @@ def main():
     post("/v1/chat/completions", {"messages": conv2, "max_tokens": 100})
     t_second = time.time() - t0
     check("adopt_latency", t_second < t_first * 0.7,
-          f"first={t_first:.1f}s second={t_second:.1f}s ratio={t_second/t_first:.2f}")
+          f"first={t_first:.1f}s second={t_second:.1f}s ratio={t_second / t_first:.2f}")
 
-    # 8. RAM-Ledger
-    print(f"[mem] MemAvailable={memavail()} GiB nach allen Tests", flush=True)
+    # 10. RAM ledger
+    print(f"[mem] MemFree={meminfo('MemFree')} GiB MemAvailable={meminfo('MemAvailable')} GiB "
+          f"nach allen Tests", flush=True)
     h = get("/health")
     print(f"[mem] requests={h.get('requests')}", flush=True)
     print(f"[done] PASS={PASS} FAIL={FAIL}", flush=True)

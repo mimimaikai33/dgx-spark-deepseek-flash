@@ -1,4 +1,4 @@
-# Continue (Qoder) — chat + autocomplete against the local server.
+# Continue — chat + autocomplete against the local server.
 # Replace SPARK_HOST with your DGX Spark's hostname or IP.
 # ~/.continue/config.yaml
 name: local-models

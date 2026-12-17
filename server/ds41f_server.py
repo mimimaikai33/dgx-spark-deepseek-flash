@@ -4,13 +4,19 @@ on ExLlamaV3 with MTP speculative decoding.
 
 Endpoints: /health, /v1/models, /v1/chat/completions (stream + non-stream, tools), /v1/completions.
 Chat rendering uses the model's own chat_template.jinja (jinja2, no transformers dep).
-Generation stops on EOS (config.eos_token_id) and on loops; one request at a time.
-A dedicated worker thread owns the generation lock and always releases it when the job
+Generation stops on EOS (config.eos_token_id) and on loops. Up to --slots requests run
+concurrently via continuous batching: one dispatcher thread owns the Generator and
+routes per-job results, each Run holds one slot semaphore and releases it when the job
 ends, so a disconnecting client can never wedge the server.
 
 Tool calling: OpenAI `tools` are rendered through the model's DSML tool format (per its
 chat template), the model's `<｜DSML｜ calls>` output is parsed back into OpenAI tool_calls,
 and assistant tool_calls / role-"tool" results in the history round-trip correctly.
+
+Thinking: thinking_mode/thinking/enable_thinking or reasoning_effort (anything but "none")
+renders the prompt in thinking mode (template ends with '<think>'); the reasoning part of
+the output is returned as `reasoning_content` (message field and streaming deltas), the
+answer follows after the closing </think> tag.
 """
 import argparse
 import asyncio
@@ -22,6 +28,7 @@ import queue
 import re
 import threading
 import time
+import traceback
 import urllib.request
 import uuid
 
@@ -63,7 +70,9 @@ class ChatRequest(BaseModel):
     parallel_tool_calls: Optional[bool] = None
     thinking_mode: Optional[str] = None
     thinking: Optional[bool] = None
-    reasoning_effort: Optional[str] = None
+    reasoning_effort: Optional[Union[str, int]] = None
+    enable_thinking: Optional[bool] = None
+    chat_template_kwargs: Optional[dict] = None
 
 
 class State:
@@ -71,7 +80,12 @@ class State:
     tokenizer = None
     config = None
     vision_model = None
-    lock = threading.Lock()
+    vision_lock = threading.Lock()   # lazy-load guard: vision tower loads once on first image request
+    tok_lock = threading.Lock()      # rust tokenizer is not thread-safe under concurrent encode
+    lock = threading.Lock()          # guards State.runs registry only
+    gen_lock = threading.Lock()       # held by the single dispatcher thread around iterate/enqueue/cancel
+    slots: threading.Semaphore = None  # set in main() from --slots
+    runs = {}                         # Job -> Run, for result routing
     model_name = "deepseek-v4.1-flash"
     started_at = time.time()
     requests = 0
@@ -95,6 +109,9 @@ def render_chat(model_dir: str, messages: list, **kwargs) -> str:
 
 
 def build_sampler(req: ChatRequest):
+    # Greedy default (temp 0.0): maximizes MTP/DSpark draft acceptance — stochastic
+    # sampling does not match greedy drafts. Clients can override temperature/top_p/
+    # top_k per request.
     temp = req.temperature if req.temperature is not None else 0.0
     top_p = req.top_p if req.top_p is not None else 1.0
     top_k = req.top_k if req.top_k is not None else 0
@@ -130,6 +147,40 @@ def tools_active(req: ChatRequest) -> bool:
     if req.tool_choice == "none":
         return False
     return True
+
+
+THINK_CLOSE = "</think>"
+
+
+def _thinking_enabled(req: ChatRequest) -> bool:
+    """True when the prompt is rendered in thinking mode (template ends with '<think>',
+    the model then emits reasoning + '</think>' + answer). Explicit switches win over
+    reasoning_effort; reasoning_effort alone ('low'..'max', or 1..100) enables thinking,
+    'none' keeps chat mode."""
+    if req.thinking_mode in ("thinking", "chat"):
+        return req.thinking_mode == "thinking"
+    if req.thinking is not None:
+        return bool(req.thinking)
+    if req.enable_thinking is not None:
+        return bool(req.enable_thinking)
+    kw = req.chat_template_kwargs if isinstance(req.chat_template_kwargs, dict) else {}
+    if kw.get("thinking_mode") in ("thinking", "chat"):
+        return kw["thinking_mode"] == "thinking"
+    for key in ("thinking", "enable_thinking"):
+        if kw.get(key) is not None:
+            return bool(kw[key])
+    if req.reasoning_effort is not None and str(req.reasoning_effort).strip() != "":
+        return str(req.reasoning_effort).strip().lower() not in ("none", "off", "disabled")
+    return False
+
+
+def split_thinking(text: str):
+    """Split raw thinking-mode output into (reasoning, content). The prompt already
+    ends with '<think>', so the output is reasoning + '</think>' + answer."""
+    idx = text.find(THINK_CLOSE)
+    if idx == -1:
+        return "", text
+    return text[:idx], text[idx + len(THINK_CLOSE):]
 
 
 def load_image(url: str):
@@ -173,40 +224,51 @@ def prepare(req: ChatRequest):
     """Turn a request into token ids. Chat requests go through the real chat template.
     Returns (ids, embeddings)."""
     if req.messages is not None:
-        kw = {"thinking_mode": "chat"}
-        if req.thinking_mode:
-            kw["thinking_mode"] = req.thinking_mode
-        elif req.thinking is not None:
-            kw["thinking_mode"] = "thinking" if req.thinking else "chat"
-        if req.reasoning_effort:
-            kw["reasoning_effort"] = req.reasoning_effort
-        if tools_active(req):
-            kw["tools"] = req.tools
-        rendered = render_chat(ARGS.model_dir, normalize_messages(req.messages),
-                               add_generation_prompt=True, **kw)
-
-        embeddings = None
-        image_urls = extract_image_urls(req.messages)
-        if image_urls:
-            if State.vision_model is None or State.config.image_token_id is None:
-                raise ValueError("images are not supported by this server (vision component not loaded)")
-            placeholder = State.tokenizer.id_to_piece[State.config.image_token_id]
-            n_ph = rendered.count(placeholder)
-            if n_ph != len(image_urls):
-                raise ValueError(
-                    f"chat template rendered {n_ph} image placeholders but the request has "
-                    f"{len(image_urls)} image(s)")
-            embeddings = [State.vision_model.get_image_embeddings(
-                tokenizer=State.tokenizer, image=load_image(u)) for u in image_urls]
-            for emb in embeddings:
-                rendered = rendered.replace(placeholder, emb.text_alias, 1)
-
-        ids = State.tokenizer.encode(rendered, encode_special_tokens=True, embeddings=embeddings)
-        return ids.view(1, -1).to(dtype=torch.long), embeddings
+        with State.tok_lock:  # rust tokenizer is not thread-safe under concurrent encode
+            return _prepare_chat(req)
     if isinstance(req.prompt, list):
         req.prompt = req.prompt[0]
-    ids = State.tokenizer.encode(req.prompt or "")
+    with State.tok_lock:
+        ids = State.tokenizer.encode(req.prompt or "")
     return ids.view(1, -1).to(dtype=torch.long), None
+
+
+def _prepare_chat(req: ChatRequest):
+    kw = {"thinking_mode": "thinking" if _thinking_enabled(req) else "chat"}
+    if req.reasoning_effort is not None and str(req.reasoning_effort).strip() != "":
+        kw["reasoning_effort"] = req.reasoning_effort
+    if tools_active(req):
+        kw["tools"] = req.tools
+    rendered = render_chat(ARGS.model_dir, normalize_messages(req.messages),
+                           add_generation_prompt=True, **kw)
+
+    embeddings = None
+    image_urls = extract_image_urls(req.messages)
+    if image_urls:
+        if State.config.image_token_id is None:
+            raise ValueError("model has no image token; vision not supported")
+        if State.vision_model is None:
+            # lazy-load: started with --no-vision, first image request loads the tower once
+            with State.vision_lock:
+                if State.vision_model is None:
+                    t1 = time.perf_counter()
+                    vm = Model.from_config(State.config, component="vision")
+                    vm.load()
+                    State.vision_model = vm
+                    print(f"[srv] vision component lazy-loaded in {time.perf_counter() - t1:.1f}s", flush=True)
+        placeholder = State.tokenizer.id_to_piece[State.config.image_token_id]
+        n_ph = rendered.count(placeholder)
+        if n_ph != len(image_urls):
+            raise ValueError(
+                f"chat template rendered {n_ph} image placeholders but the request has "
+                f"{len(image_urls)} image(s)")
+        embeddings = [State.vision_model.get_image_embeddings(
+            tokenizer=State.tokenizer, image=load_image(u)) for u in image_urls]
+        for emb in embeddings:
+            rendered = rendered.replace(placeholder, emb.text_alias, 1)
+
+    ids = State.tokenizer.encode(rendered, encode_special_tokens=True, embeddings=embeddings)
+    return ids.view(1, -1).to(dtype=torch.long), embeddings
 
 
 def clean(text: str) -> str:
@@ -259,62 +321,56 @@ def parse_tool_calls(text: str):
 
 
 class Run:
-    """One generation, owned by a worker thread. Chunks go to a queue; the lock is
-    released by the worker when the job ends, no matter what the client does. Final
-    stats land in self.meta once the job is done."""
+    """One generation occupying one slot. Chunks go to a queue; the slot semaphore is
+    released when the job ends, no matter what the client does. Final stats land in
+    self.meta once the dispatcher sees eos for this job."""
 
     def __init__(self, req: ChatRequest, ids: torch.Tensor, max_new: int, embeddings=None):
         self.req, self.ids, self.max_new, self.embeddings = req, ids, max_new, embeddings
         self.out = queue.Queue(maxsize=4096)
         self.stop_requested = threading.Event()
         self.meta = None
-        self.thread = threading.Thread(target=self._work, daemon=True)
-        self.thread.start()
+        self.job = None
 
-    def _work(self):
-        gen = State.gen
-        job = None
-        try:
-            eos_ids = [t for t in (State.config.eos_token_id,) if t is not None]
-            if State.config.eos_token_id_list:
-                eos_ids += [t for t in State.config.eos_token_id_list if t is not None]
-            job = Job(input_ids=self.ids.clone(), max_new_tokens=self.max_new,
-                      sampler=build_sampler(self.req), stop_conditions=eos_ids,
-                      stop_on_loop=True, embeddings=self.embeddings)
-            gen.enqueue(job)
-            while True:
-                progressed = False
-                for r in gen.iterate():
-                    progressed = True
-                    if r.get("stage") != "streaming":
-                        continue
-                    if r.get("eos"):
-                        self.meta = {k: r.get(k) for k in ("new_tokens", "time_prefill",
-                                                    "time_generate", "accepted_draft_tokens",
-                                                    "rejected_draft_tokens", "eos_reason")}
-                        self._put(("done", None))
-                        return
-                    if r.get("text"):
-                        self._put(("chunk", r["text"]))
-                if self.stop_requested.is_set() and job is not None:
-                    try:
-                        gen.cancel(job)
-                    except Exception:
-                        pass
-                    self._put(("done", None))
-                    return
-                if not progressed:
-                    time.sleep(0.005)
-        except Exception as e:
-            self._put(("error", str(e)))
-        finally:
-            State.lock.release()
+    def enqueue(self):
+        eos_ids = [t for t in (State.config.eos_token_id,) if t is not None]
+        if State.config.eos_token_id_list:
+            eos_ids += [t for t in State.config.eos_token_id_list if t is not None]
+        self.job = Job(input_ids=self.ids.clone(), max_new_tokens=self.max_new,
+                       sampler=build_sampler(self.req), stop_conditions=eos_ids,
+                       stop_on_loop=True, embeddings=self.embeddings)
+        with State.gen_lock:
+            State.gen.enqueue(self.job)
+            State.runs[self.job] = self
+
+    def cancel(self):
+        with State.gen_lock:
+            try:
+                State.gen.cancel(self.job)
+            except Exception:
+                pass
+            State.runs.pop(self.job, None)
+        self._put(("done", None))
+        State.slots.release()
+
+    def _route(self, r):
+        if r.get("stage") != "streaming":
+            return
+        if r.get("eos"):
+            self.meta = {k: r.get(k) for k in ("new_tokens", "time_prefill",
+                                            "time_generate", "accepted_draft_tokens",
+                                            "rejected_draft_tokens", "eos_reason")}
+            self._put(("done", None))
+            return True
+        if r.get("text"):
+            self._put(("chunk", r["text"]))
+        return False
 
     def _put(self, item):
         try:
             self.out.put(item, timeout=2.0)
         except queue.Full:
-            pass  # client is gone; drop chunks, worker still finishes and releases the lock
+            pass  # client is gone; drop chunks, the dispatcher still finishes and releases the slot
 
     def chunks(self):
         """Blocking iterator over text chunks. Raises RuntimeError on generation error."""
@@ -352,13 +408,41 @@ def mem_available_gib() -> float:
     return 99.0
 
 
+def dispatcher_loop():
+    """Single owner of the Generator: drains iterate() and routes per-job results.
+    Holds gen_lock only around generator calls so enqueue/cancel never race iterate."""
+    gen = State.gen
+    while True:
+        progressed = False
+        with State.gen_lock:
+            try:
+                for r in gen.iterate():
+                    progressed = True
+                    run = State.runs.get(r.get("job"))
+                    if run is not None and run._route(r):
+                        State.runs.pop(run.job, None)
+                        State.slots.release()
+            except Exception:
+                traceback.print_exc()
+                for run in list(State.runs.values()):
+                    run._put(("error", "dispatcher error, see server log"))
+                raise
+        if not progressed:
+            with State.lock:
+                stops = [run for run in list(State.runs.values()) if run.stop_requested.is_set()]
+            for run in stops:
+                run.cancel()
+            if not stops:
+                time.sleep(0.005)
+
+
 def start_run_sync(req: ChatRequest, max_new: int) -> Run:
-    if not State.lock.acquire(timeout=2.0):
+    if not State.slots.acquire(timeout=2.0):
         return None
     try:
-        # GB10 has no OOM net: below ~0.9 GiB MemFree, larger prefills risk a
-        # hard lockup instead of a CUDA OOM. Requests below this floor are
-        # refused (503) until headroom returns.
+        # GB10 has no OOM safety net: below ~0.9 GiB MemFree a larger prefill
+        # can hard-lock the box instead of raising a CUDA OOM. Requests under
+        # that floor are refused (503) until headroom returns.
         free_gib = mem_available_gib()
         if free_gib < 0.9:
             raise MemPressure(
@@ -371,16 +455,21 @@ def start_run_sync(req: ChatRequest, max_new: int) -> Run:
                 f"prompt has {n} tokens, context capacity is {State.max_context} tokens "
                 f"(cache size); shorten the history or reduce tool output")
         State.requests += 1
-        return Run(req, ids, max_new, embeddings=embeddings)
+        run = Run(req, ids, max_new, embeddings=embeddings)
+        run.enqueue()
+        return run
     except Exception:
-        State.lock.release()
+        State.slots.release()
         raise
 
 
 @app.get("/health")
 def health():
+    with State.lock:
+        active = len(State.runs)
     return {"status": "ok", "uptime_s": round(time.time() - State.started_at, 1),
-            "requests": State.requests, "busy": State.lock.locked()}
+            "requests": State.requests, "busy": active > 0, "active_slots": active,
+            "max_slots": State.slots._value + active if State.slots else 1}
 
 
 @app.get("/v1/models")
@@ -388,7 +477,7 @@ def models():
     return {"object": "list", "data": [{"id": State.model_name, "object": "model",
             "created": int(State.started_at), "owned_by": "local",
             "context_length": State.max_context,
-            "supports_vision": State.vision_model is not None}]}
+            "supports_vision": State.config.image_token_id is not None}]}
 
 
 def sse_payload(rid, created, delta, finish=None, usage=None):
@@ -412,33 +501,39 @@ async def chat_completions(request: Request, req: ChatRequest):
     except MemPressure as e:
         return JSONResponse({"error": {"message": str(e), "type": "memory_pressure"}}, 503)
     except Exception as e:
+        traceback.print_exc()
         return JSONResponse({"error": {"message": str(e), "type": "internal_error"}}, 500)
     if run is None:
-        return JSONResponse({"error": {"message": "server busy, one generation at a time",
+        return JSONResponse({"error": {"message": "server busy, all slots in use",
                                        "type": "server_busy"}}, 503)
     rid = "chatcmpl-" + uuid.uuid4().hex[:24]
     created = int(time.time())
     prompt_tokens = int(run.ids.shape[-1])
     with_tools = tools_active(req)
+    thinking_on = _thinking_enabled(req)
 
     if not req.stream:
         try:
             raw = await asyncio.get_event_loop().run_in_executor(None, run.collect)
         except RuntimeError as e:
+            traceback.print_exc()
             return JSONResponse({"error": {"message": str(e), "type": "internal_error"}}, 500)
         meta = run.meta or {}
         tg = meta.get("time_generate") or 0.0
         nt = meta.get("new_tokens") or 0
-        parsed = parse_tool_calls(raw) if with_tools else None
+        reasoning, body = split_thinking(raw) if thinking_on else ("", raw)
+        parsed = parse_tool_calls(body) if with_tools else None
         if parsed:
             content, tool_calls = parsed
             content = clean(apply_stop(content, req.stop))
             message = {"role": "assistant", "content": content, "tool_calls": tool_calls}
             finish = "tool_calls"
         else:
-            text = clean(apply_stop(raw, req.stop))
+            text = clean(apply_stop(body, req.stop))
             message = {"role": "assistant", "content": text}
             finish = "stop"
+        if reasoning:
+            message["reasoning_content"] = clean(reasoning).strip()
         print(f"[srv] {rid} prompt={prompt_tokens} new={nt} tok_s="
               f"{round((nt - 1) / tg, 2) if tg else '?'} eos={meta.get('eos_reason')} "
               f"tools={len(parsed[1]) if parsed else 0}", flush=True)
@@ -459,6 +554,7 @@ async def chat_completions(request: Request, req: ChatRequest):
             buf = ""
             sent = 0
             tool_mode = False
+            think_end = None  # index in buf right after the closing think tag (thinking mode)
             while True:
                 if await request.is_disconnected():
                     run.stop_requested.set()
@@ -473,8 +569,25 @@ async def chat_completions(request: Request, req: ChatRequest):
                 if item[0] == "error":
                     raise RuntimeError(item[1])
                 buf += item[1]
+                if thinking_on and think_end is None:
+                    pos = buf.find(THINK_CLOSE)
+                    if pos != -1:
+                        think_end = pos + len(THINK_CLOSE)
+                        if pos > sent:
+                            seg = clean(buf[sent:pos])
+                            if seg:
+                                yield sse_payload(rid, created, {"reasoning_content": seg})
+                        sent = think_end
+                    else:
+                        safe = max(0, len(buf) - (len(THINK_CLOSE) - 1))
+                        if safe > sent:
+                            seg = clean(buf[sent:safe])
+                            if seg:
+                                yield sse_payload(rid, created, {"reasoning_content": seg})
+                            sent = safe
+                        continue
                 if not tool_mode and with_tools:
-                    pos = buf.find(CALLS_OPEN)
+                    pos = buf.find(CALLS_OPEN, sent)
                     if pos != -1:
                         tool_mode = True
                         if pos > sent:
@@ -495,25 +608,37 @@ async def chat_completions(request: Request, req: ChatRequest):
             meta = run.meta or {}
             total = meta.get("new_tokens") or 0
             tg = meta.get("time_generate") or 0.0
-            parsed = parse_tool_calls(buf) if with_tools else None
+            if thinking_on and think_end is None:
+                # stream ended inside the think block: everything was reasoning
+                if len(buf) > sent:
+                    seg = clean(buf[sent:])
+                    if seg:
+                        yield sse_payload(rid, created, {"reasoning_content": seg})
+                sent = len(buf)
+            content_base = think_end if think_end is not None else 0
+            parse_src = buf[content_base:]
+            rel_sent = sent - content_base
+            parsed = parse_tool_calls(parse_src) if with_tools else None
             if parsed:
                 content, tool_calls = parsed
-                if len(content) > sent:
-                    yield sse_payload(rid, created, {"content": clean(content[sent:])})
+                if len(content) > rel_sent:
+                    yield sse_payload(rid, created, {"content": clean(content[rel_sent:])})
                 for i, tc in enumerate(tool_calls):
                     yield sse_payload(rid, created, {"tool_calls": [{
                         "index": i, "id": tc["id"], "type": "function",
                         "function": tc["function"]}]})
                 yield sse_payload(rid, created, {}, finish="tool_calls",
-                                  usage={"prompt_tokens": prompt_tokens, "completion_tokens": total})
+                                  usage={"prompt_tokens": prompt_tokens, "completion_tokens": total,
+                                         "total_tokens": prompt_tokens + total})
             else:
-                if len(buf) > sent:
-                    yield sse_payload(rid, created, {"content": clean(buf[sent:])})
+                if len(parse_src) > rel_sent:
+                    yield sse_payload(rid, created, {"content": clean(parse_src[rel_sent:])})
                 yield sse_payload(rid, created, {}, finish="stop",
-                                  usage={"prompt_tokens": prompt_tokens, "completion_tokens": total})
+                                  usage={"prompt_tokens": prompt_tokens, "completion_tokens": total,
+                                         "total_tokens": prompt_tokens + total})
             print(f"[srv] {rid} (stream) prompt={prompt_tokens} new={total} tok_s="
                   f"{round((total - 1) / tg, 2) if tg else '?'} eos={meta.get('eos_reason')} "
-                  f"tool_mode={tool_mode}", flush=True)
+                  f"tool_mode={tool_mode} think={thinking_on}", flush=True)
             yield "data: [DONE]\n\n"
         finally:
             run.stop_requested.set()
@@ -541,6 +666,7 @@ def completions(req: ChatRequest):
     try:
         text = clean(apply_stop(run.collect(), req.stop))
     except RuntimeError as e:
+        traceback.print_exc()
         return JSONResponse({"error": {"message": str(e), "type": "internal_error"}}, 500)
     meta = run.meta or {}
     nt = meta.get("new_tokens") or 0
@@ -560,7 +686,10 @@ def main():
     ap.add_argument("--model-name", type=str, default="deepseek-v4.1-flash")
     ap.add_argument("--no-vision", action="store_true")
     ap.add_argument("--prefill-chunk", type=int, default=2048)
+    ap.add_argument("--slots", type=int, default=4,
+                    help="concurrent generation slots (continuous batching)")
     ARGS = ap.parse_args()
+    State.slots = threading.Semaphore(ARGS.slots)
 
     print("[srv] loading model...", flush=True)
     t0 = time.perf_counter()
@@ -574,13 +703,14 @@ def main():
     except (TypeError, ValueError):
         _cs = 8192
     State.max_context = max(1024, _cs - 64)
-    # Wire tiers and drafting explicitly: model_init parses -ccs/-dcd/-dcs/-rcs
-    # and the draft flags, but ONLY the Generator constructor activates them. Passing
-    # zeros here silently disables the CPU tier, the disk tier, checkpoint-based
-    # prefix resume, and all draft tuning (the defaults would be used regardless
-    # of the command line).
+    # Wire the tiers: model_init parses -ccs/-dcd/-dcs/-rcs, but ONLY the Generator
+    # constructor activates them; zeros silently disable the CPU tier, the disk tier
+    # and the recurrent checkpoints (prefix adopt/resume).
+    # Wire the draft/chunk knobs the same way: model_init parses -ndt/-dds/-dc/-hdt,
+    # but only the Generator activates them; otherwise the defaults silently run.
     State.gen = Generator(model=model, cache=cache, tokenizer=tokenizer, draft_model=draft_model,
                           draft_cache=draft_cache,
+                          max_batch_size=ARGS.slots,
                           recurrent_cache_size=int(ARGS.recurrent_cache_size * 1024**3),
                           cpu_cache_size=int(ARGS.cpu_cache_size * 1024**3),
                           disk_cache_dir=ARGS.disk_cache_dir,
@@ -591,6 +721,7 @@ def main():
                           hybrid_draft_tokens=ARGS.hybrid_draft_tokens,
                           max_chunk_size=int(getattr(ARGS, "prefill_chunk", 2048)))
     State.model_name = ARGS.model_name
+    threading.Thread(target=dispatcher_loop, daemon=True).start()
 
     if config.image_token_id is not None and not getattr(ARGS, "no_vision", False):
         try:
