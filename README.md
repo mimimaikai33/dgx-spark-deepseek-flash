@@ -18,6 +18,14 @@ What you get, measured on one stock box (no kernel swaps, no sudo required for t
 | Memory after load (256K) | MemFree 2.17 GiB, MemAvailable 1.06 GiB (see [docs/memory.md](docs/memory.md)) |
 | Memory after heavy traffic | MemFree 1.88 GiB, MemAvailable 0.26 GiB, server RSS 3.3 GiB (stable) |
 
+## Current production status (2026-12-18)
+
+The reference box also runs the **MiaAI TensorFold recipe**
+(`MiaAI-Lab/DeepSeek-V4.1-Flash-1214-One-DGX-Spark`) as an alternative serving path:
+59–60 tok/s measured locally, full 1M context, 3.8 GiB memory floor across stress
+phases. See [docs/serving-backends.md](docs/serving-backends.md) for the three-way
+backend comparison (TensorFold vs this repo's EXL3 path vs antirez ds4).
+
 The design goal throughout was: **no quality loss, no speed loss, no silent crash modes.**
 Every flag in the recipe is there because a measurement justified it, and the measurement
 harness that produced those numbers ships in this repository.
@@ -171,6 +179,8 @@ faster). It is the acceptance gate after any change.
 - [dgx-spark-debloater](https://github.com/sambouli/dgx-spark-debloater) — OS-level daemon diet
 - [spark-attic](https://github.com/bertholomus/spark-attic) — optional: lend the 2 GiB display
   carveout back as device memory
+- [MiaAI-Lab/DeepSeek-V4.1-Flash-1214-One-DGX-Spark](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-One-DGX-Spark) — TensorFold single-Spark recipe (Apache 2.0)
+- [antirez/ds4](https://github.com/antirez/ds4) — GGUF-family DeepSeek V4 inference engine
 
 ## License
 
